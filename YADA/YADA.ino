@@ -133,6 +133,22 @@ unsigned long touchHoldStartTime = 0;
 bool touchIsBeingHeld = false;
 bool soloMode = false;  
 
+// --- Screen Sleep ---
+const unsigned long SLEEP_TIMEOUT_MS = 30000; // idle time before backlight off
+unsigned long lastActivityMs = 0;
+bool screenAsleep = false;
+
+void enterSleep() {
+  digitalWrite(TFT_BL, !TFT_BACKLIGHT_ON);
+  screenAsleep = true;
+}
+
+void wakeScreen() {
+  digitalWrite(TFT_BL, TFT_BACKLIGHT_ON);
+  screenAsleep = false;
+  lastActivityMs = millis();
+}
+
 // --- State Variables ---
 enum AppState {
   STATE_BLOCKCHAIN_SELECTION, // New state for selecting blockchain
@@ -1145,6 +1161,7 @@ void readButtons() {
   bool currentSoloContainsManual = false;
   bool currentPrevContainsManual = false;
   if (pressed) {
+    lastActivityMs = millis();
     TS_Point p = ts.getPoint();
     t_x = map(p.x, 414, 3857, 0, tft.width());
     t_y = map(p.y, 338, 3739, 0, tft.height());
@@ -1257,6 +1274,7 @@ void setup() {
     // Serial.println("Setup: Touch OK (Rotation 3).");
     pinMode(TFT_BL, OUTPUT);
     digitalWrite(TFT_BL, TFT_BACKLIGHT_ON);
+    lastActivityMs = millis();
     // Serial.println("Setup: BL OK.");
     tft.setTextColor(TFT_WHITE, TFT_BLACK);
     tft.setTextDatum(MC_DATUM);
@@ -1387,6 +1405,17 @@ void loop() {
   if (firstLoop) {
     redrawScreen = true;
     firstLoop = false;
+  }
+  if (screenAsleep) {
+    if (ts.tirqTouched() && ts.touched()) {
+      wakeScreen();
+      while (ts.touched()) { delay(10); } // swallow the wake touch
+    }
+    return;
+  }
+  if (millis() - lastActivityMs > SLEEP_TIMEOUT_MS) {
+    enterSleep();
+    return;
   }
   readButtons();
   bool pressed = ts.tirqTouched() && ts.touched();

@@ -42,7 +42,7 @@ SPIClass touchSPI(VSPI);
 XPT2046_Touchscreen ts(TOUCH_CS, TOUCH_IRQ);
 
 // --- On-Screen Buttons ---
-#define MAX_BUTTONS 7
+#define MAX_BUTTONS 8
 TFT_eSPI_Button buttons[MAX_BUTTONS];
 #define BUTTON_H 50 // Increased Height
 #define BUTTON_W 100
@@ -65,6 +65,7 @@ TFT_eSPI_Button buttons[MAX_BUTTONS];
 #define BTN_INCREMENT 5
 #define BTN_CHARSET 6
 #define BTN_SOLO   4   // New button ID
+#define BTN_PASSWORD_NEXT 7 // Separate "Nxt" button on the password screen (BTN_RIGHT/BTN_CONFIRM are the same slot)
 
 TaskHandle_t cryptoTaskHandle = NULL;
 
@@ -829,12 +830,12 @@ void showPasswordEntryScreen() {
   tft.setTextColor(TFT_WHITE, TFT_DARKCYAN);
   tft.setTextDatum(MC_DATUM);
   tft.setTextSize(2);
-  tft.drawString("Enter Wallet Password", tft.width() / 2, 30);
+  tft.drawString("Enter Wallet Password", tft.width() / 2, 24);
   int digitBoxSize = 25;
   int spacing = 6;
   int totalW = PIN_LENGTH * digitBoxSize + (PIN_LENGTH - 1) * spacing;
   int startX = (tft.width() - totalW) / 2;
-  int digitY = 80;
+  int digitY = 48;
   tft.setTextSize(2);
   tft.setTextDatum(MC_DATUM);
   for (int i = 0; i < PIN_LENGTH; i++) {
@@ -853,31 +854,25 @@ void showPasswordEntryScreen() {
     tft.drawString(tempStr, currentX + digitBoxSize / 2, digitY + digitBoxSize / 2 + 2);
   }
 
-  // Draw split buttons for next and ok (horizontal split like inc/dec)
-  int nextButtonCenterX = 230;
-  int okButtonCenterX = 280;
-  int buttonCenterY = 205;
-  buttons[BTN_RIGHT].initButton(&tft, nextButtonCenterX, buttonCenterY, SPLIT_BUTTON_W, BUTTON_H, TFT_WHITE, TFT_GREEN, TFT_BLACK, "Nxt", 2);
-  buttons[BTN_RIGHT].drawButton();
-  buttons[BTN_CONFIRM].initButton(&tft, okButtonCenterX, buttonCenterY, SPLIT_BUTTON_W, BUTTON_H, TFT_WHITE, TFT_GREEN, TFT_BLACK, "OK", 2);
-  buttons[BTN_CONFIRM].drawButton();
+  // Three wide buttons per row; edit row on top, navigation row below
+  const int wideBtnW = 96;
+  const int colX[3] = {56, 160, 264};
+  const int editRowY = 122;
+  const int navRowY = 187;
 
-  // Draw split buttons for decrement and increment
-  int decButtonCenterX = 40;
-  int incButtonCenterX = 90;
-  buttons[BTN_DECREMENT].initButton(&tft, decButtonCenterX, buttonCenterY, SPLIT_BUTTON_W, BUTTON_H, TFT_WHITE, TFT_BLUE, TFT_BLACK, "<", 2);
+  buttons[BTN_DECREMENT].initButton(&tft, colX[0], editRowY, wideBtnW, BUTTON_H, TFT_WHITE, TFT_BLUE, TFT_BLACK, "<", 2);
   buttons[BTN_DECREMENT].drawButton();
-  buttons[BTN_INCREMENT].initButton(&tft, incButtonCenterX, buttonCenterY, SPLIT_BUTTON_W, BUTTON_H, TFT_WHITE, TFT_BLUE, TFT_BLACK, ">", 2);
+  buttons[BTN_CHARSET].initButton(&tft, colX[1], editRowY, wideBtnW, BUTTON_H, TFT_WHITE, TFT_MAGENTA, TFT_BLACK, (char*)modeLabels[currentCharsetMode], 2);
+  buttons[BTN_CHARSET].drawButton();
+  buttons[BTN_INCREMENT].initButton(&tft, colX[2], editRowY, wideBtnW, BUTTON_H, TFT_WHITE, TFT_BLUE, TFT_BLACK, ">", 2);
   buttons[BTN_INCREMENT].drawButton();
 
-  // Draw charset switch button next to >
-  int charsetButtonCenterX = 140;
-  buttons[BTN_CHARSET].initButton(&tft, charsetButtonCenterX, buttonCenterY, SPLIT_BUTTON_W, BUTTON_H, TFT_WHITE, TFT_MAGENTA, TFT_BLACK, (char*)modeLabels[currentCharsetMode], 2);
-  buttons[BTN_CHARSET].drawButton();
-
-  int prevButtonCenterX = 185;
-  buttons[BTN_LEFT].initButton(&tft, prevButtonCenterX, buttonCenterY, 40, BUTTON_H, TFT_WHITE, TFT_BLUE, TFT_BLACK, "Prv", 2);
+  buttons[BTN_LEFT].initButton(&tft, colX[0], navRowY, wideBtnW, BUTTON_H, TFT_WHITE, TFT_BLUE, TFT_BLACK, "Prv", 2);
   buttons[BTN_LEFT].drawButton();
+  buttons[BTN_PASSWORD_NEXT].initButton(&tft, colX[1], navRowY, wideBtnW, BUTTON_H, TFT_WHITE, TFT_GREEN, TFT_BLACK, "Nxt", 2);
+  buttons[BTN_PASSWORD_NEXT].drawButton();
+  buttons[BTN_CONFIRM].initButton(&tft, colX[2], navRowY, wideBtnW, BUTTON_H, TFT_WHITE, TFT_GREEN, TFT_BLACK, "OK", 2);
+  buttons[BTN_CONFIRM].drawButton();
 }
 
 
@@ -1151,67 +1146,59 @@ void readButtons() {
   bool currentPrevContainsManual = false;
   if (pressed) {
     TS_Point p = ts.getPoint();
-    t_x = map(p.y, 338, 3739, tft.width(), 0);
-    t_y = map(p.x, 414, 3857, tft.height(), 0);
+    t_x = map(p.x, 414, 3857, 0, tft.width());
+    t_y = map(p.y, 338, 3739, 0, tft.height());
     //Serial.printf("L: Touch at (%d, %d)\n", t_x, t_y);
     if (!touchIsBeingHeld) {
       touchIsBeingHeld = true;
       touchHoldStartTime = millis();
     }
-    int leftBtnL = 15, leftBtnR = 85, leftBtnT = 150, leftBtnB = 240;
-    if (t_x >= leftBtnL && t_x <= leftBtnR && t_y >= leftBtnT && t_y <= leftBtnB) {
-      currentLeftContainsManual = true;
-      // Serial.println("L: Touch in Left Button (Cycle/Prev/Back/OK)");
-    }
-    // Split left for decrement and increment
-    int decBtnL = 15, decBtnR = 85, decBtnT = 201, decBtnB = 240;
-    int incBtnL = 15, incBtnR = 85, incBtnT = 151, incBtnB = 200;
-    if (t_x >= decBtnL && t_x <= decBtnR && t_y >= decBtnT && t_y <= decBtnB) {
-      currentDecContainsManual = true;
-    }
-    if (t_x >= incBtnL && t_x <= incBtnR && t_y >= incBtnT && t_y <= incBtnB) {
-      currentIncContainsManual = true;
-    }
-    // Charset switch button next to increment
-    int charsetBtnL = 15, charsetBtnR = 85, charsetBtnT = 113, charsetBtnB = 150;
-    if (currentState != STATE_PASSWORD_ENTRY) {
-      charsetBtnT = 100;
-    }
-    if (t_x >= charsetBtnL && t_x <= charsetBtnR && t_y >= charsetBtnT && t_y <= charsetBtnB) {
-      currentCharsetContainsManual = true;
-    }
-    // Split right for next and ok (horizontal split, bottom right)
-    int rightNextL = 15, rightNextR = 85, rightNextT = 46, rightNextB = 95;
-    if (currentState == STATE_PASSWORD_ENTRY) {
-      rightNextB = 81;
-    }
-    if (t_x >= rightNextL && t_x <= rightNextR && t_y >= rightNextT && t_y <= rightNextB) {
-      currentNextContainsManual = true;
-      // Serial.println("L: Touch in Next Button");
-    }
-    int rightOkL = 15, rightOkR = 85, rightOkT = 0, rightOkB = 45;
-    if (t_x >= rightOkL && t_x <= rightOkR && t_y >= rightOkT && t_y <= rightOkB) {
-      currentOkContainsManual = true;
-      // Serial.println("L: Touch in OK Button");
-    }
-    currentRightContainsManual = currentNextContainsManual || currentOkContainsManual;
-    int secretBtnL = 282, secretBtnR = 318, secretBtnT = 2, secretBtnB = 38;
-    if (t_x >= secretBtnL && t_x <= secretBtnR && t_y >= secretBtnT && t_y <= secretBtnB) {
-      currentSecretContainsManual = true;
-      // Serial.println("L: Touch in Secret Button");
-    }
-    int jumpBtnL = 215, jumpBtnR = 270, jumpBtnT = 2, jumpBtnB = 38;
-    if (t_x >= jumpBtnL && t_x <= jumpBtnR && t_y >= jumpBtnT && t_y <= jumpBtnB) {
-      currentJumpContainsManual = true;
-      // Serial.println("L: Touch in Jump Button");
-    }
-    if (currentState == STATE_PASSWORD_ENTRY && t_x >= 15 && t_x <= 85 && t_y >= 82 && t_y <= 112) {
-      currentPrevContainsManual = true;
-    }
-    int soloBtnL = 170, soloBtnR = 214, soloBtnT = 2, soloBtnB = 38;
-    if (t_x >= soloBtnL && t_x <= soloBtnR && t_y >= soloBtnT && t_y <= soloBtnB) {
-        currentSoloContainsManual = true;
-      //Serial.println("L: Touch in Solo Button");
+    switch (currentState) {
+      case STATE_WALLET_TYPE_SELECTION:
+        currentLeftContainsManual = buttons[BTN_CYCLE].contains(t_x, t_y);
+        currentRightContainsManual = buttons[BTN_RIGHT].contains(t_x, t_y);
+        break;
+      case STATE_SHOW_GENERATED_MNEMONIC:
+        currentRightContainsManual = buttons[BTN_CONFIRM].contains(t_x, t_y);
+        break;
+      case STATE_MNEMONIC_IMPORT:
+        currentLeftContainsManual = buttons[BTN_CYCLE].contains(t_x, t_y);
+        currentRightContainsManual = buttons[BTN_NEXT].contains(t_x, t_y);
+        break;
+      case STATE_PASSWORD_ENTRY:
+        currentDecContainsManual = buttons[BTN_DECREMENT].contains(t_x, t_y);
+        currentIncContainsManual = buttons[BTN_INCREMENT].contains(t_x, t_y);
+        currentCharsetContainsManual = buttons[BTN_CHARSET].contains(t_x, t_y);
+        currentPrevContainsManual = buttons[BTN_LEFT].contains(t_x, t_y);
+        currentNextContainsManual = buttons[BTN_PASSWORD_NEXT].contains(t_x, t_y);
+        currentOkContainsManual = buttons[BTN_CONFIRM].contains(t_x, t_y);
+        currentRightContainsManual = currentNextContainsManual || currentOkContainsManual;
+        break;
+      case STATE_BLOCKCHAIN_SELECTION:
+        currentLeftContainsManual = buttons[BTN_CYCLE].contains(t_x, t_y);
+        currentRightContainsManual = buttons[BTN_CONFIRM].contains(t_x, t_y);
+        break;
+      case STATE_WALLET_VIEW:
+        currentLeftContainsManual = (currentRotationIndex > 0) && buttons[BTN_LEFT].contains(t_x, t_y);
+        currentRightContainsManual = buttons[BTN_RIGHT].contains(t_x, t_y);
+        currentSecretContainsManual = buttons[BTN_SECRET].contains(t_x, t_y);
+        currentJumpContainsManual = buttons[BTN_JUMP].contains(t_x, t_y);
+        currentSoloContainsManual = buttons[BTN_SOLO].contains(t_x, t_y);
+        break;
+      case STATE_SHOW_SECRET_MNEMONIC:
+        currentLeftContainsManual = buttons[BTN_BACK].contains(t_x, t_y);
+        currentRightContainsManual = buttons[BTN_RIGHT].contains(t_x, t_y);
+        break;
+      case STATE_JUMP_ENTRY:
+        currentDecContainsManual = buttons[BTN_DECREMENT].contains(t_x, t_y);
+        currentIncContainsManual = buttons[BTN_INCREMENT].contains(t_x, t_y);
+        currentRightContainsManual = buttons[BTN_NEXT].contains(t_x, t_y);
+        break;
+      case STATE_ERROR:
+        currentLeftContainsManual = buttons[BTN_OK].contains(t_x, t_y);
+        break;
+      default:
+        break;
     }
   } else {
 

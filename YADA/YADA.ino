@@ -42,7 +42,7 @@ SPIClass touchSPI(VSPI);
 XPT2046_Touchscreen ts(TOUCH_CS, TOUCH_IRQ);
 
 // --- On-Screen Buttons ---
-#define MAX_BUTTONS 8
+#define MAX_BUTTONS 9
 TFT_eSPI_Button buttons[MAX_BUTTONS];
 #define BUTTON_H 50 // Increased Height
 #define BUTTON_W 100
@@ -66,6 +66,7 @@ TFT_eSPI_Button buttons[MAX_BUTTONS];
 #define BTN_CHARSET 6
 #define BTN_SOLO   4   // New button ID
 #define BTN_PASSWORD_NEXT 7 // Separate "Nxt" button on the password screen (BTN_RIGHT/BTN_CONFIRM are the same slot)
+#define BTN_CHAIN 8 // Chain button on the QR screen (back to Blockchain Selection)
 
 TaskHandle_t cryptoTaskHandle = NULL;
 
@@ -127,6 +128,7 @@ bool buttonIncrementTriggered = false;
 bool buttonConfirmTriggered = false;
 bool buttonCharsetTriggered = false;
 bool buttonSoloTriggered = false;
+bool buttonChainTriggered = false;
 bool buttonPrevTriggered = false;
 
 unsigned long touchHoldStartTime = 0;
@@ -1106,6 +1108,7 @@ void displaySingleRotationQR(int rIdx, const String& combinedQRData, const Strin
   int jumpButtonCenterX = tft.width() - (SECRET_BUTTON_SIZE / 2) - 5;
   int jumpButtonCenterY = (SECRET_BUTTON_SIZE / 2) + 5 + SECRET_BUTTON_SIZE + 5;
   int soloButtonCenterY   = jumpButtonCenterY + SECRET_BUTTON_SIZE + 5;   // <-- new line
+  int chainButtonCenterY  = soloButtonCenterY + SECRET_BUTTON_SIZE + 5;
   buttons[BTN_LEFT].initButton(&tft, leftButtonCenterX, leftButtonCenterY, BUTTON_W, BUTTON_H, TFT_WHITE, TFT_BLUE, TFT_BLACK, "< Prev", 2);
   buttons[BTN_RIGHT].initButton(&tft, rightButtonCenterX, rightButtonCenterY, BUTTON_W, BUTTON_H, TFT_WHITE, TFT_BLUE, TFT_BLACK, "Next >", 2);
   buttons[BTN_SECRET].initButton(&tft, secretButtonCenterX, secretButtonCenterY, SECRET_BUTTON_SIZE, SECRET_BUTTON_SIZE, TFT_WHITE, TFT_ORANGE, TFT_BLACK, "Seed", 1);
@@ -1115,7 +1118,12 @@ void displaySingleRotationQR(int rIdx, const String& combinedQRData, const Strin
       SECRET_BUTTON_SIZE, SECRET_BUTTON_SIZE,
       TFT_WHITE, soloMode ? TFT_GREEN : TFT_MAGENTA,
       TFT_BLACK, soloLabel, 1);
+  char chainLabel[] = "Chain";
+  buttons[BTN_CHAIN].initButton(&tft, jumpButtonCenterX, chainButtonCenterY,
+      SECRET_BUTTON_SIZE, SECRET_BUTTON_SIZE,
+      TFT_WHITE, TFT_BLUE, TFT_BLACK, chainLabel, 1);
   drawButtons(5);
+  buttons[BTN_CHAIN].drawButton();
   free(qrDataBuffer);
 }
 
@@ -1134,6 +1142,7 @@ void readButtons() {
   static bool wasOkPressedState = false;
   static bool wasCharsetPressedState = false;
   static bool wasSoloPressedState = false;
+  static bool wasChainPressedState = false;
   static bool wasPrevPressedState = false;
   static unsigned long lastTouchTime = 0;
   static unsigned long lastSoloTouchTime = 0;  // ← NEW LINE
@@ -1147,6 +1156,7 @@ void readButtons() {
   buttonConfirmTriggered = false;
   buttonCharsetTriggered = false;
   buttonSoloTriggered = false;
+  buttonChainTriggered = false;
   buttonPrevTriggered = false;
   bool pressed = ts.tirqTouched() && ts.touched();
   bool currentLeftContainsManual = false;
@@ -1159,6 +1169,7 @@ void readButtons() {
   bool currentOkContainsManual = false;
   bool currentCharsetContainsManual = false;
   bool currentSoloContainsManual = false;
+  bool currentChainContainsManual = false;
   bool currentPrevContainsManual = false;
   if (pressed) {
     lastActivityMs = millis();
@@ -1201,6 +1212,7 @@ void readButtons() {
         currentSecretContainsManual = buttons[BTN_SECRET].contains(t_x, t_y);
         currentJumpContainsManual = buttons[BTN_JUMP].contains(t_x, t_y);
         currentSoloContainsManual = buttons[BTN_SOLO].contains(t_x, t_y);
+        currentChainContainsManual = buttons[BTN_CHAIN].contains(t_x, t_y);
         break;
       case STATE_SHOW_SECRET_MNEMONIC:
         currentLeftContainsManual = buttons[BTN_BACK].contains(t_x, t_y);
@@ -1240,6 +1252,10 @@ void readButtons() {
     //Serial.println("SOLO BUTTON ACTIVATED!");
   }
   wasSoloPressedState = currentSoloContainsManual;
+  if (wasChainPressedState && !currentChainContainsManual) {
+    buttonChainTriggered = true;
+  }
+  wasChainPressedState = currentChainContainsManual;
   wasLeftPressedState = currentLeftContainsManual;
   wasRightPressedState = currentRightContainsManual;
   wasSecretPressedState = currentSecretContainsManual;
@@ -1399,6 +1415,7 @@ void loop() {
     buttonConfirmTriggered = false;
     buttonCharsetTriggered = false;
     buttonSoloTriggered = false;
+    buttonChainTriggered = false;
     buttonPrevTriggered = false;
     touchIsBeingHeld = false;
   }
@@ -1759,6 +1776,15 @@ void loop() {
         } else if (buttonSoloTriggered) {
             soloMode = !soloMode;
             walletNeedsRedraw = true;   
+        } else if (buttonChainTriggered) {
+            // Serial.println("L: Wallet: Chain Button -> Blockchain Selection");
+            cachedRotationIndex = -1;
+            cachedParentKey = HDPrivateKey();
+            cachedPrevParentKey = HDPrivateKey();
+            cachedPrevRotationIndex = -1;
+            hdWalletKey = HDPrivateKey();
+            currentState = STATE_BLOCKCHAIN_SELECTION;
+            goto end_wallet_view_logic;
         } else if (buttonRightTriggered) {
             currentRotationIndex = (currentRotationIndex + 1) % (MAX_ROTATION_INDEX + 1);
             // Serial.printf("L: Wallet: Next Rotation -> %d\n", currentRotationIndex);

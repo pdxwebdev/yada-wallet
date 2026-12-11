@@ -1,6 +1,6 @@
 {
   "name": "YadaCoin Hardware Wallet",
-  "version": "1.6.3",
+  "version": "1.6.4",
   "builds": [
     {
       "chipFamily": "ESP32",

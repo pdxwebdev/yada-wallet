@@ -11,6 +11,7 @@ secp256k1_context* secp = nullptr;  // ← ADD THIS
 #include <vector>
 #include "bech32.h"
 #include <esp_system.h>
+#include <esp_sleep.h>
 #include "esp_heap_caps.h"
 #include <stdint.h>        // For uint32_t
 #include <arpa/inet.h>     // For ntohl (Network to Host Long for endianness handling)
@@ -42,7 +43,7 @@ SPIClass touchSPI(VSPI);
 XPT2046_Touchscreen ts(TOUCH_CS, TOUCH_IRQ);
 
 // --- On-Screen Buttons ---
-#define MAX_BUTTONS 9
+#define MAX_BUTTONS 10
 TFT_eSPI_Button buttons[MAX_BUTTONS];
 #define BUTTON_H 50 // Increased Height
 #define BUTTON_W 100
@@ -67,6 +68,7 @@ TFT_eSPI_Button buttons[MAX_BUTTONS];
 #define BTN_SOLO   4   // New button ID
 #define BTN_PASSWORD_NEXT 7 // Separate "Nxt" button on the password screen (BTN_RIGHT/BTN_CONFIRM are the same slot)
 #define BTN_CHAIN 8 // Chain button on the QR screen (back to Blockchain Selection)
+#define BTN_WAKEPIN 9 // Wake PIN setup button on the QR screen
 
 TaskHandle_t cryptoTaskHandle = NULL;
 
@@ -129,27 +131,12 @@ bool buttonConfirmTriggered = false;
 bool buttonCharsetTriggered = false;
 bool buttonSoloTriggered = false;
 bool buttonChainTriggered = false;
+bool buttonWakePinTriggered = false;
 bool buttonPrevTriggered = false;
 
 unsigned long touchHoldStartTime = 0;
 bool touchIsBeingHeld = false;
 bool soloMode = false;  
-
-// --- Screen Sleep ---
-const unsigned long SLEEP_TIMEOUT_MS = 30000; // idle time before backlight off
-unsigned long lastActivityMs = 0;
-bool screenAsleep = false;
-
-void enterSleep() {
-  digitalWrite(TFT_BL, !TFT_BACKLIGHT_ON);
-  screenAsleep = true;
-}
-
-void wakeScreen() {
-  digitalWrite(TFT_BL, TFT_BACKLIGHT_ON);
-  screenAsleep = false;
-  lastActivityMs = millis();
-}
 
 // --- State Variables ---
 enum AppState {
@@ -162,9 +149,178 @@ enum AppState {
   STATE_SHOW_SECRET_MNEMONIC,
   STATE_ERROR,
   STATE_JUMP_ENTRY,
-  STATE_MNEMONIC_IMPORT
+  STATE_MNEMONIC_IMPORT,
+  STATE_WAKE_UNLOCK,
+  STATE_WAKE_SETUP
 };
 AppState currentState = STATE_BLOCKCHAIN_SELECTION; // Start with blockchain selection
+
+// --- Screen Sleep ---
+const unsigned long SLEEP_TIMEOUT_MS = 30000; // idle time before backlight off
+unsigned long lastActivityMs = 0;
+bool screenAsleep = false;
+AppState stateBeforeSleep = STATE_WALLET_VIEW;
+bool forceRedraw = false;
+
+void enterSleep() {
+  digitalWrite(TFT_BL, !TFT_BACKLIGHT_ON);
+  if (currentState != STATE_WAKE_UNLOCK) {
+    stateBeforeSleep = currentState;
+  }
+  screenAsleep = true;
+}
+
+void bytesToHex(const uint8_t* bytes, size_t len, char* out) {
+  const char* hexd = "0123456789abcdef";
+  for (size_t i = 0; i < len; i++) {
+    out[i * 2] = hexd[bytes[i] >> 4];
+    out[i * 2 + 1] = hexd[bytes[i] & 0x0F];
+  }
+  out[len * 2] = '\0';
+}
+
+void hashWakePin(const char* pin, const char* saltHex, char* outHex64) {
+  uint8_t salt[16];
+  hexToBytes(String(saltHex), salt, sizeof(salt));
+  mbedtls_sha256_context ctx;
+  mbedtls_sha256_init(&ctx);
+  mbedtls_sha256_starts(&ctx, 0);
+  mbedtls_sha256_update(&ctx, salt, sizeof(salt));
+  mbedtls_sha256_update(&ctx, (const uint8_t*)pin, strlen(pin));
+  uint8_t hash[32];
+  mbedtls_sha256_finish(&ctx, hash);
+  mbedtls_sha256_free(&ctx);
+  bytesToHex(hash, sizeof(hash), outHex64);
+}
+
+// --- Wake PIN (locks screen after sleep) ---
+const int WAKE_PIN_LEN = 6;
+const size_t WAKE_SALT_LEN = 16;
+const char* WAKE_SALT_KEY = "WAKE_PIN_SALT";
+const char* WAKE_HASH_KEY = "WAKE_PIN_HASH";
+const char* WAKE_FAILS_KEY = "WAKE_FAILS";
+const int WAKE_MAX_ATTEMPTS = 3;
+bool wakePinConfigured = false;
+char wakeBuffer[WAKE_PIN_LEN + 1];
+char wakeSetupFirst[WAKE_PIN_LEN + 1];
+int wakeDigitIndex = 0;
+int wakeCurrentDigit = 0;
+bool wakeSetupConfirming = false;
+int wakeFailCount = 0;
+
+bool loadWakeFailCount() {
+  if (!prefs.begin(PREFS_NAMESPACE, true)) return false;
+  wakeFailCount = prefs.getUChar(WAKE_FAILS_KEY, 0);
+  prefs.end();
+  return true;
+}
+
+void storeWakeFailCount(int n) {
+  wakeFailCount = n;
+  if (!prefs.begin(PREFS_NAMESPACE, false)) return;
+  prefs.putUChar(WAKE_FAILS_KEY, (uint8_t)n);
+  prefs.end();
+}
+
+bool isWakePinConfigured() {
+  if (!prefs.begin(PREFS_NAMESPACE, true)) return false;
+  bool ok = prefs.isKey(WAKE_HASH_KEY) && prefs.isKey(WAKE_SALT_KEY);
+  prefs.end();
+  return ok;
+}
+
+bool saveWakePin(const char* pin) {
+  uint8_t salt[WAKE_SALT_LEN];
+  esp_fill_random(salt, sizeof(salt));
+  char saltHex[WAKE_SALT_LEN * 2 + 1];
+  bytesToHex(salt, sizeof(salt), saltHex);
+  char hashHex[65];
+  hashWakePin(pin, saltHex, hashHex);
+  if (!prefs.begin(PREFS_NAMESPACE, false)) return false;
+  bool ok = prefs.putString(WAKE_SALT_KEY, saltHex) && prefs.putString(WAKE_HASH_KEY, hashHex);
+  prefs.remove(WAKE_FAILS_KEY);
+  prefs.end();
+  if (ok) {
+    wakePinConfigured = true;
+    wakeFailCount = 0;
+  }
+  return ok;
+}
+
+bool verifyWakePin(const char* pin) {
+  if (!prefs.begin(PREFS_NAMESPACE, true)) return false;
+  String saltHex = prefs.getString(WAKE_SALT_KEY, "");
+  String expected = prefs.getString(WAKE_HASH_KEY, "");
+  prefs.end();
+  if (saltHex.length() != WAKE_SALT_LEN * 2 || expected.length() != 64) return false;
+  char hashHex[65];
+  hashWakePin(pin, saltHex.c_str(), hashHex);
+  return expected.equals(String(hashHex));
+}
+
+
+void resetWakeEntry() {
+  memset(wakeBuffer, 0, sizeof(wakeBuffer));
+  wakeDigitIndex = 0;
+  wakeCurrentDigit = 0;
+}
+
+void startWakeSetup() {
+  memset(wakeSetupFirst, 0, sizeof(wakeSetupFirst));
+  wakeSetupConfirming = false;
+  resetWakeEntry();
+  currentState = STATE_WAKE_SETUP;
+}
+
+void showWakePinScreen(const char* title, const char* subtitle) {
+  tft.fillScreen(TFT_DARKCYAN);
+  tft.setTextColor(TFT_WHITE, TFT_DARKCYAN);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextSize(2);
+  tft.drawString(title, tft.width() / 2, 26);
+  if (subtitle && subtitle[0]) {
+    tft.setTextSize(1);
+    tft.drawString(subtitle, tft.width() / 2, 52);
+  }
+  int digitBoxSize = 34;
+  int spacing = 10;
+  int totalW = WAKE_PIN_LEN * digitBoxSize + (WAKE_PIN_LEN - 1) * spacing;
+  int startX = (tft.width() - totalW) / 2;
+  int digitY = 70;
+  tft.setTextSize(2);
+  for (int i = 0; i < WAKE_PIN_LEN; i++) {
+    int currentX = startX + i * (digitBoxSize + spacing);
+    uint16_t boxColor = (i == wakeDigitIndex) ? TFT_YELLOW : TFT_WHITE;
+    tft.drawRect(currentX, digitY, digitBoxSize, digitBoxSize, boxColor);
+    char displayChar;
+    if (i < wakeDigitIndex) {
+      displayChar = '*';
+    } else if (i == wakeDigitIndex) {
+      displayChar = '0' + wakeCurrentDigit;
+    } else {
+      displayChar = '_';
+    }
+    char tempStr[2] = {displayChar, '\0'};
+    tft.drawString(tempStr, currentX + digitBoxSize / 2, digitY + digitBoxSize / 2 + 2);
+  }
+  const int wideBtnW = 80;
+  const int editRowY = 130;
+  const int navRowY = 195;
+  buttons[BTN_DECREMENT].initButton(&tft, 70, editRowY, wideBtnW, BUTTON_H, TFT_WHITE, TFT_BLUE, TFT_BLACK, "<", 2);
+  buttons[BTN_DECREMENT].drawButton();
+  tft.setTextSize(2);
+  tft.setTextColor(TFT_WHITE, TFT_DARKCYAN);
+  tft.drawString("0-9", 160, editRowY);
+  buttons[BTN_INCREMENT].initButton(&tft, 250, editRowY, wideBtnW, BUTTON_H, TFT_WHITE, TFT_BLUE, TFT_BLACK, ">", 2);
+  buttons[BTN_INCREMENT].drawButton();
+  buttons[BTN_LEFT].initButton(&tft, 60, navRowY, wideBtnW, BUTTON_H, TFT_WHITE, TFT_BLUE, TFT_BLACK, "Prv", 2);
+  buttons[BTN_LEFT].drawButton();
+  buttons[BTN_PASSWORD_NEXT].initButton(&tft, 160, navRowY, wideBtnW, BUTTON_H, TFT_WHITE, TFT_GREEN, TFT_BLACK, "Nxt", 2);
+  buttons[BTN_PASSWORD_NEXT].drawButton();
+  buttons[BTN_CONFIRM].initButton(&tft, 260, navRowY, wideBtnW, BUTTON_H, TFT_WHITE, TFT_GREEN, TFT_BLACK, "OK", 2);
+  buttons[BTN_CONFIRM].drawButton();
+}
+
 
 // Provisioned flag
 bool provisioned = false;
@@ -1122,9 +1278,53 @@ void displaySingleRotationQR(int rIdx, const String& combinedQRData, const Strin
   buttons[BTN_CHAIN].initButton(&tft, jumpButtonCenterX, chainButtonCenterY,
       SECRET_BUTTON_SIZE, SECRET_BUTTON_SIZE,
       TFT_WHITE, TFT_BLUE, TFT_BLACK, chainLabel, 1);
+  int wakePinButtonCenterX = (SECRET_BUTTON_SIZE / 2) + 5;
+  int wakePinButtonCenterY = (SECRET_BUTTON_SIZE / 2) + 5;
+  char pinLabel[] = "PIN";
+  buttons[BTN_WAKEPIN].initButton(&tft, wakePinButtonCenterX, wakePinButtonCenterY,
+      SECRET_BUTTON_SIZE, SECRET_BUTTON_SIZE,
+      TFT_WHITE, TFT_DARKGREEN, TFT_BLACK, pinLabel, 1);
   drawButtons(5);
   buttons[BTN_CHAIN].drawButton();
+  buttons[BTN_WAKEPIN].drawButton();
   free(qrDataBuffer);
+}
+
+void wipeSeedAndPowerOff() {
+  static const char* wipeKeys[] = {
+    MNEMONIC_KEY, PROVISIONED_KEY, ROTATION_INDEX_KEY, CHAINCODE_KEY,
+    BLOCKCHAIN_INDEX_KEY, "CACHED_KEY", "CACHED_DEPTH", "CACHED_FINGERPRINT",
+    "CACHED_CHILD_NUM", "CACHED_PREV_KEY", "CACHED_PREV_CHAINCODE",
+    "CACHED_PREV_ROTATION", "CACHED_PREV_DEPTH", "CACHED_PREV_FINGERPRINT",
+    "CACHED_PREV_CHILD_NUM", WAKE_SALT_KEY, WAKE_HASH_KEY, WAKE_FAILS_KEY
+  };
+  if (prefs.begin(PREFS_NAMESPACE, false)) {
+    for (size_t i = 0; i < sizeof(wipeKeys) / sizeof(wipeKeys[0]); i++) {
+      prefs.remove(wipeKeys[i]);
+    }
+    prefs.end();
+  }
+  memset(password, 0, sizeof(password));
+  memset(wakeBuffer, 0, sizeof(wakeBuffer));
+  memset(wakeSetupFirst, 0, sizeof(wakeSetupFirst));
+  wakePinConfigured = false;
+  passwordConfirmed = false;
+  provisioned = false;
+  loadedMnemonic = "";
+  cachedParentKey = HDPrivateKey();
+  cachedPrevParentKey = HDPrivateKey();
+  hdWalletKey = HDPrivateKey();
+  tft.fillScreen(TFT_RED);
+  tft.setTextColor(TFT_WHITE, TFT_RED);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextSize(2);
+  tft.drawString("SEED ERASED", tft.width() / 2, tft.height() / 2 - 10);
+  tft.setTextSize(1);
+  tft.drawString("Too many wrong PINs. Device powered off.", tft.width() / 2, tft.height() / 2 + 15);
+  delay(3000);
+  digitalWrite(TFT_BL, !TFT_BACKLIGHT_ON);
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  esp_deep_sleep_start();
 }
 
 // ========================================
@@ -1143,6 +1343,7 @@ void readButtons() {
   static bool wasCharsetPressedState = false;
   static bool wasSoloPressedState = false;
   static bool wasChainPressedState = false;
+  static bool wasWakePinPressedState = false;
   static bool wasPrevPressedState = false;
   static unsigned long lastTouchTime = 0;
   static unsigned long lastSoloTouchTime = 0;  // ← NEW LINE
@@ -1157,6 +1358,7 @@ void readButtons() {
   buttonCharsetTriggered = false;
   buttonSoloTriggered = false;
   buttonChainTriggered = false;
+  buttonWakePinTriggered = false;
   buttonPrevTriggered = false;
   bool pressed = ts.tirqTouched() && ts.touched();
   bool currentLeftContainsManual = false;
@@ -1170,6 +1372,7 @@ void readButtons() {
   bool currentCharsetContainsManual = false;
   bool currentSoloContainsManual = false;
   bool currentChainContainsManual = false;
+  bool currentWakePinContainsManual = false;
   bool currentPrevContainsManual = false;
   if (pressed) {
     lastActivityMs = millis();
@@ -1213,6 +1416,7 @@ void readButtons() {
         currentJumpContainsManual = buttons[BTN_JUMP].contains(t_x, t_y);
         currentSoloContainsManual = buttons[BTN_SOLO].contains(t_x, t_y);
         currentChainContainsManual = buttons[BTN_CHAIN].contains(t_x, t_y);
+        currentWakePinContainsManual = buttons[BTN_WAKEPIN].contains(t_x, t_y);
         break;
       case STATE_SHOW_SECRET_MNEMONIC:
         currentLeftContainsManual = buttons[BTN_BACK].contains(t_x, t_y);
@@ -1222,6 +1426,15 @@ void readButtons() {
         currentDecContainsManual = buttons[BTN_DECREMENT].contains(t_x, t_y);
         currentIncContainsManual = buttons[BTN_INCREMENT].contains(t_x, t_y);
         currentRightContainsManual = buttons[BTN_NEXT].contains(t_x, t_y);
+        break;
+      case STATE_WAKE_UNLOCK:
+      case STATE_WAKE_SETUP:
+        currentDecContainsManual = buttons[BTN_DECREMENT].contains(t_x, t_y);
+        currentIncContainsManual = buttons[BTN_INCREMENT].contains(t_x, t_y);
+        currentPrevContainsManual = buttons[BTN_LEFT].contains(t_x, t_y);
+        currentNextContainsManual = buttons[BTN_PASSWORD_NEXT].contains(t_x, t_y);
+        currentOkContainsManual = buttons[BTN_CONFIRM].contains(t_x, t_y);
+        currentRightContainsManual = currentNextContainsManual || currentOkContainsManual;
         break;
       case STATE_ERROR:
         currentLeftContainsManual = buttons[BTN_OK].contains(t_x, t_y);
@@ -1256,6 +1469,10 @@ void readButtons() {
     buttonChainTriggered = true;
   }
   wasChainPressedState = currentChainContainsManual;
+  if (wasWakePinPressedState && !currentWakePinContainsManual) {
+    buttonWakePinTriggered = true;
+  }
+  wasWakePinPressedState = currentWakePinContainsManual;
   wasLeftPressedState = currentLeftContainsManual;
   wasRightPressedState = currentRightContainsManual;
   wasSecretPressedState = currentSecretContainsManual;
@@ -1382,6 +1599,9 @@ void setup() {
         prefs.end();
     }
 
+    wakePinConfigured = isWakePinConfigured();
+    loadWakeFailCount();
+
     // Check provisioning status
     if (provisioned && loadedMnemonic.length() > 10) {
         // Serial.println("L: Device provisioned, skipping to Password Entry");
@@ -1403,6 +1623,10 @@ void loop() {
   static bool firstLoop = true;
   static AppState lastState = STATE_WALLET_TYPE_SELECTION; // Reflects new initial state
   bool redrawScreen = false;
+  if (forceRedraw) {
+    redrawScreen = true;
+    forceRedraw = false;
+  }
   if (currentState != lastState) {
     redrawScreen = true;
     lastState = currentState;
@@ -1416,6 +1640,7 @@ void loop() {
     buttonCharsetTriggered = false;
     buttonSoloTriggered = false;
     buttonChainTriggered = false;
+    buttonWakePinTriggered = false;
     buttonPrevTriggered = false;
     touchIsBeingHeld = false;
   }
@@ -1425,7 +1650,14 @@ void loop() {
   }
   if (screenAsleep) {
     if (ts.tirqTouched() && ts.touched()) {
-      wakeScreen();
+      screenAsleep = false;
+      digitalWrite(TFT_BL, TFT_BACKLIGHT_ON);
+      lastActivityMs = millis();
+      if (wakePinConfigured) {
+        resetWakeEntry();
+        currentState = STATE_WAKE_UNLOCK;
+        forceRedraw = true;
+      }
       while (ts.touched()) { delay(10); } // swallow the wake touch
     }
     return;
@@ -1729,6 +1961,132 @@ void loop() {
       }
       break;
 
+    case STATE_WAKE_SETUP: {
+      const char* title = wakeSetupConfirming ? "Confirm Wake PIN" : "Set Wake PIN";
+      const char* subtitle = wakeSetupConfirming ? "Re-enter to confirm" : "6 digits - required on wake";
+      if (redrawScreen) {
+        showWakePinScreen(title, subtitle);
+      }
+      if (buttonDecrementTriggered) {
+        wakeCurrentDigit = (wakeCurrentDigit + 9) % 10;
+        showWakePinScreen(title, subtitle);
+      } else if (buttonIncrementTriggered) {
+        wakeCurrentDigit = (wakeCurrentDigit + 1) % 10;
+        showWakePinScreen(title, subtitle);
+      } else if (buttonPrevTriggered) {
+        if (wakeDigitIndex > 0) {
+          wakeDigitIndex--;
+          wakeCurrentDigit = wakeBuffer[wakeDigitIndex] - '0';
+          showWakePinScreen(title, subtitle);
+        } else if (wakeSetupConfirming) {
+          wakeSetupConfirming = false;
+          resetWakeEntry();
+          showWakePinScreen("Set Wake PIN", "6 digits - required on wake");
+        } else {
+          // Back out of PIN setup without changes
+          currentState = STATE_WALLET_VIEW;
+          forceRedraw = true;
+        }
+      } else if (buttonRightTriggered) {
+        wakeBuffer[wakeDigitIndex] = '0' + wakeCurrentDigit;
+        if (wakeDigitIndex < WAKE_PIN_LEN - 1) {
+          wakeDigitIndex++;
+          wakeCurrentDigit = 0;
+          showWakePinScreen(title, subtitle);
+        } else {
+          wakeBuffer[WAKE_PIN_LEN] = '\0';
+          if (!wakeSetupConfirming) {
+            strncpy(wakeSetupFirst, wakeBuffer, WAKE_PIN_LEN + 1);
+            wakeSetupConfirming = true;
+            resetWakeEntry();
+            showWakePinScreen("Confirm Wake PIN", "Re-enter to confirm");
+          } else if (strncmp(wakeSetupFirst, wakeBuffer, WAKE_PIN_LEN) == 0) {
+            if (saveWakePin(wakeBuffer)) {
+              tft.fillScreen(TFT_DARKGREEN);
+              tft.setTextColor(TFT_WHITE, TFT_DARKGREEN);
+              tft.setTextDatum(MC_DATUM);
+              tft.setTextSize(2);
+              tft.drawString("Wake PIN Set", tft.width() / 2, tft.height() / 2);
+              delay(1200);
+              memset(wakeSetupFirst, 0, sizeof(wakeSetupFirst));
+            } else {
+              tft.fillScreen(TFT_RED);
+              tft.setTextColor(TFT_WHITE, TFT_RED);
+              tft.setTextDatum(MC_DATUM);
+              tft.setTextSize(2);
+              tft.drawString("Save Failed", tft.width() / 2, tft.height() / 2);
+              delay(1200);
+            }
+            memset(wakeBuffer, 0, sizeof(wakeBuffer));
+            wakeDigitIndex = 0;
+            wakeCurrentDigit = 0;
+            currentState = STATE_WALLET_VIEW;
+            forceRedraw = true;
+          } else {
+            tft.fillScreen(TFT_RED);
+            tft.setTextColor(TFT_WHITE, TFT_RED);
+            tft.setTextDatum(MC_DATUM);
+            tft.setTextSize(2);
+            tft.drawString("PINs Don't Match", tft.width() / 2, tft.height() / 2);
+            delay(1200);
+            wakeSetupConfirming = false;
+            memset(wakeSetupFirst, 0, sizeof(wakeSetupFirst));
+            resetWakeEntry();
+            showWakePinScreen("Set Wake PIN", "6 digits - required on wake");
+          }
+        }
+      }
+      break;
+    }
+    case STATE_WAKE_UNLOCK: {
+      char subtitle[40];
+      int remaining = WAKE_MAX_ATTEMPTS - wakeFailCount;
+      snprintf(subtitle, sizeof(subtitle), "%d attempt%s remaining", remaining, remaining == 1 ? "" : "s");
+      if (redrawScreen) {
+        showWakePinScreen("Enter Wake PIN", subtitle);
+      }
+      if (buttonDecrementTriggered) {
+        wakeCurrentDigit = (wakeCurrentDigit + 9) % 10;
+        showWakePinScreen("Enter Wake PIN", subtitle);
+      } else if (buttonIncrementTriggered) {
+        wakeCurrentDigit = (wakeCurrentDigit + 1) % 10;
+        showWakePinScreen("Enter Wake PIN", subtitle);
+      } else if (buttonPrevTriggered) {
+        if (wakeDigitIndex > 0) {
+          wakeDigitIndex--;
+          wakeCurrentDigit = wakeBuffer[wakeDigitIndex] - '0';
+          showWakePinScreen("Enter Wake PIN", subtitle);
+        }
+      } else if (buttonRightTriggered) {
+        wakeBuffer[wakeDigitIndex] = '0' + wakeCurrentDigit;
+        if (wakeDigitIndex < WAKE_PIN_LEN - 1) {
+          wakeDigitIndex++;
+          wakeCurrentDigit = 0;
+          showWakePinScreen("Enter Wake PIN", subtitle);
+        } else {
+          wakeBuffer[WAKE_PIN_LEN] = '\0';
+          if (verifyWakePin(wakeBuffer)) {
+            storeWakeFailCount(0);
+            memset(wakeBuffer, 0, sizeof(wakeBuffer));
+            currentState = stateBeforeSleep;
+            forceRedraw = true;
+          } else {
+            int fails = wakeFailCount + 1;
+            storeWakeFailCount(fails);
+            memset(wakeBuffer, 0, sizeof(wakeBuffer));
+            wakeDigitIndex = 0;
+            wakeCurrentDigit = 0;
+            if (fails >= WAKE_MAX_ATTEMPTS) {
+              wipeSeedAndPowerOff(); // does not return
+            }
+            snprintf(subtitle, sizeof(subtitle), "%d attempt%s remaining",
+                     WAKE_MAX_ATTEMPTS - fails, (WAKE_MAX_ATTEMPTS - fails) == 1 ? "" : "s");
+            showWakePinScreen("Enter Wake PIN", subtitle);
+          }
+        }
+      }
+      break;
+    }
     case STATE_BLOCKCHAIN_SELECTION:
       if (redrawScreen) {
           showBlockchainSelectionScreen();
@@ -1776,6 +2134,10 @@ void loop() {
         } else if (buttonSoloTriggered) {
             soloMode = !soloMode;
             walletNeedsRedraw = true;   
+        } else if (buttonWakePinTriggered) {
+            // Serial.println("L: Wallet: PIN Button -> Wake PIN Setup");
+            startWakeSetup();
+            goto end_wallet_view_logic;
         } else if (buttonChainTriggered) {
             // Serial.println("L: Wallet: Chain Button -> Blockchain Selection");
             cachedRotationIndex = -1;

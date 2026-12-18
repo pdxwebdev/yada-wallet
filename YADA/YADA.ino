@@ -3,6 +3,7 @@
 #include <Networks.h>         // Part of the Bitcoin library
 #include <Preferences.h>      // Built-in ESP32 library
 #include <QRCodeGenerator.h>  // https://github.com/Tomstark/QRCodeGenerator
+#include "pq_wallet.h"
 #include "bip39_wordlist.h"   // Needs to be included (Make sure this file exists in your project)
 #include <BigNumber.h>        // https://github.com/nickgammon/BigNumber download and load the zip file as a library
 #include <mbedtls/sha256.h>
@@ -94,13 +95,15 @@ struct BlockchainConfig {
   const char* name; // Display name (e.g., "YadaCoin", "BSC")
   uint32_t derivationIndex; // Hardened index (e.g., 0' for YadaCoin, 1' for BSC)
   const Network* network; // Network parameters for address generation
+  bool pqMode; // Use the post-quantum ML-DSA wallet flow
 };
 
 BlockchainConfig blockchains[] = {
-  {"YadaCoin", 0, &Mainnet}, // YadaCoin uses Bitcoin-style Mainnet
-  {"BSC", 1, &Mainnet},   // BSC with custom network
-  {"Bitcoin",  86, &Mainnet},      // BIP86: m/86'/0'/0' → bech32 bc1
-  {"Base", 2, &Mainnet}   // Base, same keccak address as BSC
+  {"YadaCoin Secp", 0, &Mainnet, false}, // YadaCoin uses Bitcoin-style Mainnet
+  {"BSC", 1, &Mainnet, false},   // BSC with custom network
+  {"Bitcoin",  86, &Mainnet, false},      // BIP86: m/86'/0'/0' → bech32 bc1
+  {"Base", 2, &Mainnet, false},   // Base, same keccak address as BSC
+  {"YadaCoin PQ", 0, &Mainnet, true}
 };
 
 const int NUM_BLOCKCHAINS = sizeof(blockchains) / sizeof(blockchains[0]);
@@ -137,6 +140,9 @@ bool buttonPrevTriggered = false;
 unsigned long touchHoldStartTime = 0;
 bool touchIsBeingHeld = false;
 bool soloMode = false;  
+int pqFrameIndex = 0;
+int pqKeyRotation = -1;
+bool pqKeyPrepared = false;
 
 // --- State Variables ---
 enum AppState {
@@ -1410,7 +1416,7 @@ void readButtons() {
         currentRightContainsManual = buttons[BTN_CONFIRM].contains(t_x, t_y);
         break;
       case STATE_WALLET_VIEW:
-        currentLeftContainsManual = (currentRotationIndex > 0) && buttons[BTN_LEFT].contains(t_x, t_y);
+        currentLeftContainsManual = (blockchains[selectedBlockchainIndex].pqMode || currentRotationIndex > 0) && buttons[BTN_LEFT].contains(t_x, t_y);
         currentRightContainsManual = buttons[BTN_RIGHT].contains(t_x, t_y);
         currentSecretContainsManual = buttons[BTN_SECRET].contains(t_x, t_y);
         currentJumpContainsManual = buttons[BTN_JUMP].contains(t_x, t_y);
@@ -2117,6 +2123,47 @@ void loop() {
 
     case STATE_WALLET_VIEW: {
         bool walletNeedsRedraw = redrawScreen;
+        if (blockchains[selectedBlockchainIndex].pqMode) {
+            if (buttonChainTriggered) {
+                pqClearWallet();
+                pqKeyPrepared = false;
+                pqKeyRotation = -1;
+                pqFrameIndex = 0;
+                currentState = STATE_BLOCKCHAIN_SELECTION;
+                goto end_wallet_view_logic;
+            }
+            if (!passwordConfirmed || loadedMnemonic.length() == 0) {
+                displayErrorScreen("PIN Not Confirmed");
+                goto end_wallet_view_logic;
+            }
+            if (!pqKeyPrepared || pqKeyRotation != currentRotationIndex) {
+                if (!pqPrepareWallet(loadedMnemonic.c_str(), password, currentRotationIndex)) {
+                    displayErrorScreen("PQ Key Generation Failed");
+                    goto end_wallet_view_logic;
+                }
+                pqKeyPrepared = true;
+                pqKeyRotation = currentRotationIndex;
+                pqFrameIndex = 0;
+                walletNeedsRedraw = true;
+            }
+            if (buttonRightTriggered && pqFrameIndex + 1 < pqFrameCount()) {
+                pqFrameIndex++;
+                walletNeedsRedraw = true;
+            }
+            if (buttonLeftTriggered && pqFrameIndex > 0) {
+                pqFrameIndex--;
+                walletNeedsRedraw = true;
+            }
+            if (walletNeedsRedraw) {
+                String frame = pqFrameAt(pqFrameIndex);
+                if (frame.length() == 0) {
+                    displayErrorScreen("PQ QR Frame Error");
+                } else {
+                    displaySingleRotationQR(pqFrameIndex, frame, "PQ", 12);
+                }
+            }
+            goto end_wallet_view_logic;
+        }
         if (buttonSecretTriggered) {
             // Serial.println("L: Wallet: Secret Button -> Show Secret Mnemonic");
             currentState = STATE_SHOW_SECRET_MNEMONIC;

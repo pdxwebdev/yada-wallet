@@ -2152,13 +2152,15 @@ void loop() {
                 pqLastAutoAdvanceMs = millis();
                 walletNeedsRedraw = true;
             }
-            if (buttonRightTriggered && pqFrameIndex + 1 < pqFrameCount()) {
-                pqFrameIndex++;
+            if (buttonRightTriggered) {
+                currentRotationIndex = (currentRotationIndex + 1) % (MAX_ROTATION_INDEX + 1);
+                pqFrameIndex = 0;
                 pqLastAutoAdvanceMs = millis();
                 walletNeedsRedraw = true;
             }
-            if (buttonLeftTriggered && pqFrameIndex > 0) {
-                pqFrameIndex--;
+            if (buttonLeftTriggered) {
+                currentRotationIndex = (currentRotationIndex + MAX_ROTATION_INDEX) % (MAX_ROTATION_INDEX + 1);
+                pqFrameIndex = 0;
                 pqLastAutoAdvanceMs = millis();
                 walletNeedsRedraw = true;
             }

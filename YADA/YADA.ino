@@ -1255,8 +1255,7 @@ void displaySingleRotationQR(int rIdx, const String& combinedQRData, const Strin
   String tit = String(blockchains[selectedBlockchainIndex].name) + ": " + String(rIdx);
   if (label == "PQ") {
     int total = pqFrameCount();
-    String kind = rIdx == 0 ? "header" : (rIdx == 1 ? "metadata" : "data");
-    tit = "PQ QR " + String(rIdx + 1) + "/" + String(total) + " " + kind;
+    tit = "PQ QR R" + String(pqKeyRotation) + " " + String(rIdx + 1) + "/" + String(total);
   }
   tft.drawString(tit, tft.width() / 2, topMargin, 2);
   for (uint8_t y = 0; y < qr.size; y++) {

@@ -143,6 +143,7 @@ bool soloMode = false;
 int pqFrameIndex = 0;
 int pqKeyRotation = -1;
 bool pqKeyPrepared = false;
+unsigned long pqLastAutoAdvanceMs = 0;
 
 // --- State Variables ---
 enum AppState {
@@ -2144,14 +2145,22 @@ void loop() {
                 pqKeyPrepared = true;
                 pqKeyRotation = currentRotationIndex;
                 pqFrameIndex = 0;
+                pqLastAutoAdvanceMs = millis();
                 walletNeedsRedraw = true;
             }
             if (buttonRightTriggered && pqFrameIndex + 1 < pqFrameCount()) {
                 pqFrameIndex++;
+                pqLastAutoAdvanceMs = millis();
                 walletNeedsRedraw = true;
             }
             if (buttonLeftTriggered && pqFrameIndex > 0) {
                 pqFrameIndex--;
+                pqLastAutoAdvanceMs = millis();
+                walletNeedsRedraw = true;
+            }
+            if (pqFrameCount() > 1 && millis() - pqLastAutoAdvanceMs >= 900) {
+                pqFrameIndex = (pqFrameIndex + 1) % pqFrameCount();
+                pqLastAutoAdvanceMs = millis();
                 walletNeedsRedraw = true;
             }
             if (walletNeedsRedraw) {

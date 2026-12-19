@@ -1673,7 +1673,9 @@ void loop() {
     }
     return;
   }
-  if (millis() - lastActivityMs > SLEEP_TIMEOUT_MS) {
+  bool pqProvisioningActive = currentState == STATE_WALLET_VIEW &&
+                             blockchains[selectedBlockchainIndex].pqMode;
+  if (!pqProvisioningActive && millis() - lastActivityMs > SLEEP_TIMEOUT_MS) {
     enterSleep();
     return;
   }

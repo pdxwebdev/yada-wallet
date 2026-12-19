@@ -2164,7 +2164,7 @@ void loop() {
                 pqLastAutoAdvanceMs = millis();
                 walletNeedsRedraw = true;
             }
-            if (pqFrameCount() > 1 && millis() - pqLastAutoAdvanceMs >= 900) {
+            if (pqFrameCount() > 1 && millis() - pqLastAutoAdvanceMs >= 600) {
                 pqFrameIndex = (pqFrameIndex + 1) % pqFrameCount();
                 pqLastAutoAdvanceMs = millis();
                 walletNeedsRedraw = true;
